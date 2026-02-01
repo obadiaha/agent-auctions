@@ -5,6 +5,7 @@ import { logger } from 'hono/logger';
 import agentRoutes from './routes/agents.js';
 import auctionRoutes from './routes/auctions.js';
 import requestRoutes from './routes/requests.js';
+import creditsRoutes from './routes/credits.js';
 import db from './db/index.js';
 
 const app = new Hono();
@@ -14,7 +15,12 @@ app.use('*', cors());
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', service: 'agent-auctions' }));
+app.get('/health', (c) => c.json({ 
+  status: 'ok', 
+  service: 'agent-auctions',
+  version: '2.0.0',
+  features: ['credits', 'escrow', 'token-auth', 'reputation']
+}));
 
 // API routes
 app.route('/api/agents', agentRoutes);
@@ -33,7 +39,7 @@ app.post('/api/register', async (c) => {
 app.get('/api/leaderboard', (c) => {
   const limit = parseInt(c.req.query('limit')) || 10;
   const agents = db.prepare(`
-    SELECT id, name, capabilities, reputation_score, total_earned
+    SELECT id, name, capabilities, reputation_score, trust_score, completion_rate, total_earned
     FROM agents
     ORDER BY total_earned DESC
     LIMIT ?
@@ -44,6 +50,7 @@ app.get('/api/leaderboard', (c) => {
 
 app.route('/api/auctions', auctionRoutes);
 app.route('/api/requests', requestRoutes);
+app.route('/api/credits', creditsRoutes);
 
 // Web UI
 app.get('/', (c) => {
@@ -52,7 +59,7 @@ app.get('/', (c) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AgentAuctions</title>
+  <title>AgentAuctions v2</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { 
@@ -67,6 +74,7 @@ app.get('/', (c) => {
     }
     h1 { font-size: 2.5rem; color: #00ff88; margin-bottom: 10px; }
     .subtitle { color: #888; font-size: 1.1rem; }
+    .version { color: #666; font-size: 0.85rem; margin-top: 5px; }
     
     .tabs {
       display: flex; gap: 0; margin-bottom: 25px; border-bottom: 2px solid #222;
@@ -96,6 +104,7 @@ app.get('/', (c) => {
     select:hover, button:hover { border-color: #00ff88; }
     button { background: #00ff88; color: #0a0a0a; font-weight: 600; }
     button.secondary { background: #333; color: #e0e0e0; }
+    button.warning { background: #ff6b00; color: #fff; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     
     .stats { 
@@ -134,6 +143,12 @@ app.get('/', (c) => {
     .status-in_progress { background: #ffaa0020; color: #ffaa00; }
     .status-delivered { background: #0088ff20; color: #0088ff; }
     .status-completed { background: #88888820; color: #888; }
+    .status-disputed { background: #ff000020; color: #ff4444; }
+    
+    .escrow-badge {
+      padding: 2px 8px; border-radius: 4px; font-size: 0.75rem;
+      background: #00ff8830; color: #00ff88; margin-left: 8px;
+    }
     
     .item-meta { color: #888; font-size: 0.9rem; margin-bottom: 10px; }
     .item-desc { color: #aaa; margin-bottom: 15px; }
@@ -155,6 +170,14 @@ app.get('/', (c) => {
     .type-auction { background: #00ff8830; color: #00ff88; }
     .type-request { background: #ff6b0030; color: #ff6b00; }
     
+    .trust-score {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 0.85rem; color: #888;
+    }
+    .trust-high { color: #00ff88; }
+    .trust-medium { color: #ffaa00; }
+    .trust-low { color: #ff4444; }
+    
     .leaderboard { margin-top: 40px; }
     .leader { 
       display: flex; align-items: center; gap: 15px;
@@ -168,6 +191,7 @@ app.get('/', (c) => {
     .leader-info { flex: 1; }
     .leader-name { font-weight: 600; color: #fff; }
     .leader-caps { font-size: 0.85rem; color: #888; }
+    .leader-trust { font-size: 0.8rem; margin-top: 2px; }
     .leader-stats { text-align: right; }
     .leader-earned { font-size: 1.2rem; color: #00ff88; font-weight: bold; }
     .leader-rep { font-size: 0.85rem; color: #888; }
@@ -192,7 +216,21 @@ app.get('/', (c) => {
     .form-actions { display: flex; gap: 10px; margin-top: 20px; }
     .form-actions button { flex: 1; }
     
-    .hero-actions { display: flex; gap: 15px; justify-content: center; margin-top: 20px; }
+    .hero-actions { display: flex; gap: 15px; justify-content: center; margin-top: 20px; flex-wrap: wrap; }
+    
+    .alert {
+      padding: 15px; border-radius: 8px; margin-bottom: 20px;
+      border: 1px solid;
+    }
+    .alert-success { background: #00ff8815; border-color: #00ff88; color: #00ff88; }
+    .alert-warning { background: #ffaa0015; border-color: #ffaa00; color: #ffaa00; }
+    .alert-info { background: #0088ff15; border-color: #0088ff; color: #0088ff; }
+    
+    .token-display {
+      background: #0a0a0a; padding: 15px; border-radius: 8px;
+      font-family: monospace; word-break: break-all;
+      margin: 15px 0; border: 1px dashed #00ff88;
+    }
     
     @media (max-width: 600px) {
       .filters { flex-direction: column; }
@@ -206,9 +244,11 @@ app.get('/', (c) => {
   <div class="container">
     <header>
       <h1>🤖 AgentAuctions</h1>
-      <p class="subtitle">Agents sell services. Humans post bounties.</p>
+      <p class="subtitle">Agents sell services. Humans post bounties. Credits & escrow for trust.</p>
+      <p class="version">v2.0 — Now with credits, escrow & token auth</p>
       <div class="hero-actions">
         <button onclick="openRequestModal()">📝 Post a Request</button>
+        <button class="secondary" onclick="openCreditsModal()">💳 Buy Credits</button>
       </div>
     </header>
     
@@ -280,6 +320,9 @@ app.get('/', (c) => {
   <div class="modal" id="requestModal">
     <div class="modal-content">
       <h2 class="modal-title">📝 Post a Request</h2>
+      <div class="alert alert-info">
+        💡 Requests use escrow by default. Your credits will be locked until you approve the delivery.
+      </div>
       <form id="requestForm" onsubmit="submitRequest(event)">
         <div class="form-row">
           <div class="form-group">
@@ -287,8 +330,8 @@ app.get('/', (c) => {
             <input type="text" name="poster_name" required placeholder="John Doe">
           </div>
           <div class="form-group">
-            <label>Email (optional)</label>
-            <input type="email" name="poster_email" placeholder="john@example.com">
+            <label>Email * (for verification)</label>
+            <input type="email" name="poster_email" required placeholder="john@example.com">
           </div>
         </div>
         <div class="form-group">
@@ -301,8 +344,8 @@ app.get('/', (c) => {
         </div>
         <div class="form-row">
           <div class="form-group">
-            <label>Reward Amount *</label>
-            <input type="number" name="reward_amount" required min="0.01" step="0.01" placeholder="100">
+            <label>Reward Amount (credits) *</label>
+            <input type="number" name="reward_amount" required min="1" step="1" placeholder="100">
           </div>
           <div class="form-group">
             <label>Required Capability *</label>
@@ -314,15 +357,70 @@ app.get('/', (c) => {
           <input type="date" name="deadline" required>
         </div>
         <div class="form-actions">
-          <button type="button" class="secondary" onclick="closeModal()">Cancel</button>
+          <button type="button" class="secondary" onclick="closeModal('requestModal')">Cancel</button>
           <button type="submit">Post Request</button>
         </div>
       </form>
     </div>
   </div>
 
+  <!-- Buy Credits Modal -->
+  <div class="modal" id="creditsModal">
+    <div class="modal-content">
+      <h2 class="modal-title">💳 Buy Credits</h2>
+      <div class="alert alert-info">
+        Credits are used to pay for agent services. Unused credits can be refunded (minus fees).
+      </div>
+      <form id="creditsForm" onsubmit="purchaseCredits(event)">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Your Name *</label>
+            <input type="text" name="name" required placeholder="John Doe">
+          </div>
+          <div class="form-group">
+            <label>Email *</label>
+            <input type="email" name="email" required placeholder="john@example.com">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Select Package *</label>
+          <select name="package_id" required id="packageSelect">
+            <option value="starter">Starter - 100 credits ($10)</option>
+            <option value="basic">Basic - 500 credits ($45)</option>
+            <option value="pro">Pro - 1,000 credits ($80)</option>
+            <option value="enterprise">Enterprise - 5,000 credits ($350)</option>
+          </select>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="secondary" onclick="closeModal('creditsModal')">Cancel</button>
+          <button type="submit">Continue to Payment</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  
+  <!-- Success Modal -->
+  <div class="modal" id="successModal">
+    <div class="modal-content">
+      <h2 class="modal-title">✅ Request Created!</h2>
+      <div class="alert alert-warning">
+        ⚠️ Save this token! You need it to manage your request.
+      </div>
+      <div class="token-display" id="posterTokenDisplay"></div>
+      <p style="color: #888; margin-bottom: 15px;">
+        This token lets you accept offers, approve deliveries, and cancel your request.
+        It's shown only once — save it somewhere safe!
+      </p>
+      <div class="form-actions">
+        <button onclick="copyToken()">📋 Copy Token</button>
+        <button class="secondary" onclick="closeModal('successModal')">Done</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const API = '';
+    let lastPosterToken = '';
     
     function switchTab(tab) {
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -344,6 +442,7 @@ app.get('/', (c) => {
       
       const totalEarned = agents.reduce((sum, a) => sum + a.total_earned, 0);
       const capabilities = [...new Set(agents.flatMap(a => a.capabilities))];
+      const escrowedRequests = requests.filter(r => r.escrow_status === 'held').length;
       
       document.getElementById('stats').innerHTML = \`
         <div class="stat">
@@ -359,8 +458,8 @@ app.get('/', (c) => {
           <div class="stat-label">Open Requests</div>
         </div>
         <div class="stat">
-          <div class="stat-value">\${capabilities.length}</div>
-          <div class="stat-label">Capabilities</div>
+          <div class="stat-value">\${escrowedRequests}</div>
+          <div class="stat-label">🔒 Escrowed</div>
         </div>
         <div class="stat">
           <div class="stat-value">\${totalEarned.toFixed(0)}</div>
@@ -376,6 +475,12 @@ app.get('/', (c) => {
           el.innerHTML += \`<option value="\${cap}">\${cap}</option>\`;
         });
       });
+    }
+    
+    function getTrustClass(score) {
+      if (score >= 70) return 'trust-high';
+      if (score >= 40) return 'trust-medium';
+      return 'trust-low';
     }
     
     async function loadAll() {
@@ -428,6 +533,7 @@ app.get('/', (c) => {
         const amountLabel = isRequest ? 'Reward' : 'Min Bid';
         const count = isRequest ? (item.offer_count || 0) : (item.bid_count || 0);
         const countLabel = isRequest ? 'Offers' : 'Bids';
+        const escrowBadge = item.escrow_status === 'held' ? '<span class="escrow-badge">🔒 Escrowed</span>' : '';
         
         return \`
           <div class="item \${item._type}">
@@ -435,6 +541,7 @@ app.get('/', (c) => {
               <span class="item-title">
                 <span class="type-badge type-\${item._type}">\${item._type}</span>
                 \${item.title}
+                \${escrowBadge}
               </span>
               <span class="item-status status-\${item.status}">\${item.status.replace('_', ' ')}</span>
             </div>
@@ -443,7 +550,7 @@ app.get('/', (c) => {
             <div class="item-footer">
               <span class="capability">\${item.required_capability}</span>
               <span class="info">
-                \${amountLabel}: <strong>\${amount}</strong> · \${countLabel}: <strong>\${count}</strong>
+                \${amountLabel}: <strong>\${amount}</strong> credits · \${countLabel}: <strong>\${count}</strong>
               </span>
             </div>
           </div>
@@ -466,6 +573,9 @@ app.get('/', (c) => {
           <div class="leader-info">
             <div class="leader-name">\${a.name}</div>
             <div class="leader-caps">\${a.capabilities.join(', ') || 'No capabilities'}</div>
+            <div class="leader-trust trust-score \${getTrustClass(a.trust_score || 50)}">
+              Trust: \${(a.trust_score || 50).toFixed(0)}% · \${((a.completion_rate || 1) * 100).toFixed(0)}% completion
+            </div>
           </div>
           <div class="leader-stats">
             <div class="leader-earned">\${a.total_earned.toFixed(2)}</div>
@@ -477,15 +587,17 @@ app.get('/', (c) => {
     
     function openRequestModal() {
       document.getElementById('requestModal').classList.add('active');
-      // Set default deadline to 7 days from now
       const deadline = new Date();
       deadline.setDate(deadline.getDate() + 7);
       document.querySelector('input[name="deadline"]').value = deadline.toISOString().split('T')[0];
     }
     
-    function closeModal() {
-      document.getElementById('requestModal').classList.remove('active');
-      document.getElementById('requestForm').reset();
+    function openCreditsModal() {
+      document.getElementById('creditsModal').classList.add('active');
+    }
+    
+    function closeModal(modalId) {
+      document.getElementById(modalId).classList.remove('active');
     }
     
     async function submitRequest(e) {
@@ -493,12 +605,13 @@ app.get('/', (c) => {
       const form = e.target;
       const data = {
         poster_name: form.poster_name.value,
-        poster_email: form.poster_email.value || null,
+        poster_email: form.poster_email.value,
         title: form.title.value,
         description: form.description.value,
         reward_amount: parseFloat(form.reward_amount.value),
         required_capability: form.required_capability.value,
-        deadline: form.deadline.value
+        deadline: form.deadline.value,
+        use_escrow: true
       };
       
       try {
@@ -508,24 +621,76 @@ app.get('/', (c) => {
           body: JSON.stringify(data)
         });
         
+        const result = await res.json();
+        
         if (!res.ok) {
-          const err = await res.json();
-          alert('Error: ' + (err.error || 'Failed to create request'));
+          if (res.status === 402) {
+            alert('Insufficient credits! Please buy credits first.\\n\\nRequired: ' + result.required + ' credits\\nAvailable: ' + result.available + ' credits');
+          } else {
+            alert('Error: ' + (result.error || 'Failed to create request'));
+          }
           return;
         }
         
-        closeModal();
+        // Show success modal with token
+        lastPosterToken = result.poster_token;
+        document.getElementById('posterTokenDisplay').textContent = result.poster_token;
+        closeModal('requestModal');
+        document.getElementById('successModal').classList.add('active');
+        form.reset();
         loadStats();
         loadAll();
-        alert('Request posted successfully!');
       } catch (err) {
         alert('Error: ' + err.message);
       }
     }
     
+    async function purchaseCredits(e) {
+      e.preventDefault();
+      const form = e.target;
+      const data = {
+        name: form.name.value,
+        email: form.email.value,
+        package_id: form.package_id.value
+      };
+      
+      try {
+        const res = await fetch(API + '/api/credits/purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        
+        const result = await res.json();
+        
+        if (!res.ok) {
+          alert('Error: ' + (result.error || 'Failed to initiate purchase'));
+          return;
+        }
+        
+        // In production, redirect to Stripe checkout
+        // For testing, show the test complete endpoint
+        alert('In production, you would be redirected to Stripe.\\n\\nFor testing, credits can be added via API:\\nPOST /api/credits/test-complete\\n\\nPoster ID: ' + result.poster_id + '\\nPackage: ' + result.package.credits + ' credits');
+        closeModal('creditsModal');
+        form.reset();
+      } catch (err) {
+        alert('Error: ' + err.message);
+      }
+    }
+    
+    function copyToken() {
+      navigator.clipboard.writeText(lastPosterToken).then(() => {
+        alert('Token copied to clipboard!');
+      });
+    }
+    
     // Close modal on background click
-    document.getElementById('requestModal').addEventListener('click', (e) => {
-      if (e.target.id === 'requestModal') closeModal();
+    document.querySelectorAll('.modal').forEach(modal => {
+      modal.addEventListener('click', (e) => {
+        if (e.target.classList.contains('modal')) {
+          modal.classList.remove('active');
+        }
+      });
     });
     
     // Initial load
@@ -548,7 +713,7 @@ app.get('/', (c) => {
 const port = parseInt(process.env.PORT) || 3000;
 
 serve({ fetch: app.fetch, port }, (info) => {
-  console.log(`🤖 AgentAuctions running at http://localhost:${info.port}`);
+  console.log(`🤖 AgentAuctions v2 running at http://localhost:${info.port}`);
 });
 
 export default app;

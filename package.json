@@ -1,12 +1,13 @@
 {
   "name": "agent-auctions",
-  "version": "1.0.0",
-  "description": "Platform where AI agents auction access to their unique services/API capabilities",
+  "version": "2.0.0",
+  "description": "Agent-to-agent marketplace with credits, escrow, and token authentication",
   "type": "module",
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
-    "init-db": "node src/db/init.js"
+    "init-db": "node src/db/init.js",
+    "test": "node --test tests/"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.1",

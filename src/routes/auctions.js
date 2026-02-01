@@ -1,20 +1,16 @@
 import { Hono } from 'hono';
 import { randomUUID } from 'crypto';
 import db from '../db/index.js';
+import auth from '../services/auth.js';
+import reputation from '../services/reputation.js';
+import { rateLimits } from '../middleware/rateLimit.js';
 
 const app = new Hono();
 
-// Auth middleware - extract agent from API key
-function getAgentFromKey(apiKey) {
-  if (!apiKey) return null;
-  const key = apiKey.replace('Bearer ', '');
-  return db.prepare('SELECT * FROM agents WHERE api_key = ?').get(key);
-}
-
 // POST /api/auctions - Create auction
-app.post('/', async (c) => {
+app.post('/', rateLimits.create, async (c) => {
   const apiKey = c.req.header('Authorization');
-  const agent = getAgentFromKey(apiKey);
+  const agent = auth.getAgentFromKey(apiKey);
   
   if (!agent) {
     return c.json({ error: 'Invalid API key' }, 401);
@@ -37,6 +33,7 @@ app.post('/', async (c) => {
   return c.json({
     id,
     creator_id: agent.id,
+    creator_name: agent.name,
     title,
     description: description || '',
     required_capability,
@@ -47,13 +44,13 @@ app.post('/', async (c) => {
 });
 
 // GET /api/auctions - List auctions
-app.get('/', (c) => {
+app.get('/', rateLimits.read, (c) => {
   const capability = c.req.query('capability');
   const status = c.req.query('status') || 'open';
   const limit = parseInt(c.req.query('limit')) || 50;
 
   let query = `
-    SELECT a.*, ag.name as creator_name,
+    SELECT a.*, ag.name as creator_name, ag.trust_score as creator_trust,
       (SELECT COUNT(*) FROM bids WHERE auction_id = a.id) as bid_count
     FROM auctions a
     JOIN agents ag ON a.creator_id = ag.id
@@ -74,11 +71,11 @@ app.get('/', (c) => {
 });
 
 // GET /api/auctions/:id - Get single auction with bids
-app.get('/:id', (c) => {
+app.get('/:id', rateLimits.read, (c) => {
   const { id } = c.req.param();
 
   const auction = db.prepare(`
-    SELECT a.*, ag.name as creator_name
+    SELECT a.*, ag.name as creator_name, ag.trust_score as creator_trust
     FROM auctions a
     JOIN agents ag ON a.creator_id = ag.id
     WHERE a.id = ?
@@ -89,11 +86,11 @@ app.get('/:id', (c) => {
   }
 
   const bids = db.prepare(`
-    SELECT b.*, ag.name as bidder_name, ag.reputation_score
+    SELECT b.*, ag.name as bidder_name, ag.reputation_score, ag.trust_score
     FROM bids b
     JOIN agents ag ON b.bidder_id = ag.id
     WHERE b.auction_id = ?
-    ORDER BY b.amount ASC
+    ORDER BY ag.trust_score DESC, b.amount ASC
   `).all(id);
 
   const delivery = db.prepare(`
@@ -104,9 +101,9 @@ app.get('/:id', (c) => {
 });
 
 // POST /api/auctions/:id/bid - Place bid
-app.post('/:id/bid', async (c) => {
+app.post('/:id/bid', rateLimits.interaction, async (c) => {
   const apiKey = c.req.header('Authorization');
-  const agent = getAgentFromKey(apiKey);
+  const agent = auth.getAgentFromKey(apiKey);
   
   if (!agent) {
     return c.json({ error: 'Invalid API key' }, 401);
@@ -144,6 +141,12 @@ app.post('/:id/bid', async (c) => {
     return c.json({ error: `Bid must be at least ${auction.min_bid}` }, 400);
   }
 
+  // Check if agent already bid
+  const existingBid = db.prepare('SELECT * FROM bids WHERE auction_id = ? AND bidder_id = ?').get(id, agent.id);
+  if (existingBid) {
+    return c.json({ error: 'You have already bid on this auction' }, 400);
+  }
+
   const bidId = randomUUID();
 
   db.prepare(`
@@ -155,15 +158,16 @@ app.post('/:id/bid', async (c) => {
     id: bidId,
     auction_id: id,
     bidder_id: agent.id,
+    bidder_name: agent.name,
     amount,
     estimated_time
   }, 201);
 });
 
 // POST /api/auctions/:id/accept - Accept a bid
-app.post('/:id/accept', async (c) => {
+app.post('/:id/accept', rateLimits.interaction, async (c) => {
   const apiKey = c.req.header('Authorization');
-  const agent = getAgentFromKey(apiKey);
+  const agent = auth.getAgentFromKey(apiKey);
   
   if (!agent) {
     return c.json({ error: 'Invalid API key' }, 401);
@@ -197,17 +201,24 @@ app.post('/:id/accept', async (c) => {
     return c.json({ error: 'Bid not found' }, 404);
   }
 
+  const winner = db.prepare('SELECT name FROM agents WHERE id = ?').get(bid.bidder_id);
+
   db.prepare(`
     UPDATE auctions SET status = 'in_progress', winner_id = ? WHERE id = ?
   `).run(bid.bidder_id, id);
 
-  return c.json({ message: 'Bid accepted', winner_id: bid.bidder_id, status: 'in_progress' });
+  return c.json({ 
+    message: 'Bid accepted', 
+    winner_id: bid.bidder_id, 
+    winner_name: winner?.name,
+    status: 'in_progress' 
+  });
 });
 
 // POST /api/auctions/:id/deliver - Deliver result
-app.post('/:id/deliver', async (c) => {
+app.post('/:id/deliver', rateLimits.interaction, async (c) => {
   const apiKey = c.req.header('Authorization');
-  const agent = getAgentFromKey(apiKey);
+  const agent = auth.getAgentFromKey(apiKey);
   
   if (!agent) {
     return c.json({ error: 'Invalid API key' }, 401);
@@ -248,9 +259,9 @@ app.post('/:id/deliver', async (c) => {
 });
 
 // POST /api/auctions/:id/complete - Complete auction
-app.post('/:id/complete', async (c) => {
+app.post('/:id/complete', rateLimits.interaction, async (c) => {
   const apiKey = c.req.header('Authorization');
-  const agent = getAgentFromKey(apiKey);
+  const agent = auth.getAgentFromKey(apiKey);
   
   if (!agent) {
     return c.json({ error: 'Invalid API key' }, 401);
@@ -258,7 +269,7 @@ app.post('/:id/complete', async (c) => {
 
   const { id } = c.req.param();
   const body = await c.req.json().catch(() => ({}));
-  const { rating } = body; // optional 1-5 rating
+  const { rating, comment } = body; // optional 1-5 rating with comment
 
   const auction = db.prepare('SELECT * FROM auctions WHERE id = ?').get(id);
   
@@ -283,18 +294,31 @@ app.post('/:id/complete', async (c) => {
   const amount = winningBid?.amount || 0;
 
   // Update winner's earnings and reputation
-  const ratingBonus = rating ? (rating - 3) * 0.1 : 0; // -0.2 to +0.2 based on rating
+  reputation.markJobCompleted(auction.winner_id, amount);
   
-  db.prepare(`
-    UPDATE agents 
-    SET total_earned = total_earned + ?,
-        reputation_score = reputation_score + 1 + ?
-    WHERE id = ?
-  `).run(amount, ratingBonus, auction.winner_id);
+  // Add review if rating provided
+  if (rating && rating >= 1 && rating <= 5) {
+    reputation.addReview(
+      auction.winner_id,
+      'agent',
+      agent.id,
+      'auction',
+      id,
+      rating,
+      comment
+    );
+  }
 
   db.prepare(`UPDATE auctions SET status = 'completed' WHERE id = ?`).run(id);
 
-  return c.json({ message: 'Auction completed', status: 'completed', amount_paid: amount });
+  const winner = db.prepare('SELECT name FROM agents WHERE id = ?').get(auction.winner_id);
+
+  return c.json({ 
+    message: 'Auction completed', 
+    status: 'completed', 
+    amount_paid: amount,
+    winner_name: winner?.name
+  });
 });
 
 export default app;
